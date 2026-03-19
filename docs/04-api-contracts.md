@@ -4,7 +4,7 @@
 
 ## 1. Java 后台与 Python 编排器
 
-后台作为管理中心与编排器通信，发送任务请求并接收状态更新。建议采用 `REST+WebHook` 或 `gRPC` 双向通信。以下是推荐的主要接口：
+后台作为管理中心与编排器通信，发送任务请求并接收状态更新。第一版固定采用 `REST + WebHook`，后续如有性能或跨语言治理需求再演进到 gRPC。以下是推荐的主要接口：
 
 ### 1.1 创建任务
 
@@ -35,6 +35,41 @@
 1. **REST 调用**：后台调用 `POST /internal/tasks/{taskId}/start`，传递任务 ID 和必要参数，编排器返回接收状态或错误信息。
 2. **消息队列**：后台向队列发布任务消息，编排器订阅队列启动处理。
 
+第一版固定使用 REST 调用，避免在基础阶段引入额外消息基础设施。
+
+### 1.1.1 启动编排任务
+
+`POST /internal/tasks/{taskId}/start`
+
+```json
+{
+  "taskId": "123456",
+  "type": "auto",
+  "description": "订单模块报错：NullPointerException",
+  "logs": ["trace-id-xx"],
+  "env": "dev",
+  "assignee": "u_1",
+  "approvers": ["ou_xxx"],
+  "watchers": ["ou_yyy"],
+  "manualTargetRepo": "order-service",
+  "callbackBaseUrl": "https://admin.example.com"
+}
+```
+
+说明：
+
+- `manualTargetRepo` 为第一版推荐的兜底字段。当自动定位尚未稳定或任务发起人已知目标仓库时，可直接指定主仓库。
+- `callbackBaseUrl` 用于编排器拼接状态回写和审批恢复调用地址。
+
+返回：
+
+```json
+{
+  "accepted": true,
+  "runId": "run-123456-1"
+}
+```
+
 
 ### 1.2 状态回写
 
@@ -57,6 +92,49 @@
 ```
 
 后台收到状态回调后应更新数据库，并通过 WebSocket 等推送给前端。同时根据节点和状态触发相应业务逻辑，例如记录审批信息或发布信息。
+
+约束：
+
+- `taskId + nodeId + timestamp` 不能作为幂等键，后台需使用编排器生成的 `eventId` 去重。
+- 同一节点允许多次回写，例如 `RUNNING -> FAILED -> RETRYING -> SUCCESS`，后台应按事件顺序落库为节点运行历史，而不是只覆盖当前值。
+
+### 1.3 审批结果回注编排器
+
+`POST /internal/tasks/{taskId}/approval-result`
+
+由后台在收到飞书审批回调并完成权限校验、去重、审批记录落库后调用，用于恢复编排器执行。
+
+```json
+{
+  "taskId": "123",
+  "nodeId": "request_approval",
+  "approvalId": "appr-1",
+  "action": "approve",
+  "comment": "可以发 dev",
+  "operator": "ou_f91eccede8f09537827a",
+  "eventId": "feishu-event-001"
+}
+```
+
+返回：
+
+```json
+{
+  "accepted": true
+}
+```
+
+约束：
+
+- 后台是审批判定的唯一入口。编排器不直接暴露给飞书。
+- `eventId` 必须用于审批回调幂等。
+- 编排器收到 `approve` 后，先检查风险策略是否允许自动 merge/deploy；不允许时仅将任务状态推进到 `APPROVED_NO_AUTO_DEPLOY`。
+
+### 1.4 取消任务
+
+`POST /internal/tasks/{taskId}/cancel`
+
+用于后台人工终止任务。编排器收到后应将图状态标记为 `CANCELLED`，并停止未开始的后续节点。
 
 
 ## 2. 后台与飞书（审批与通知）
@@ -136,6 +214,12 @@
 
 后台收到后应根据 `action` 将审批结果写入数据库并通知编排器继续执行或终止。
 
+第一版审批语义固定如下：
+
+- `approve`：同意当前 MR 方案。若风险策略允许，则由后台先调用 GitLab merge MR，再通知编排器进入发布节点。
+- `reject`：终止任务，不再继续生成新方案。
+- `redo`：保留任务和 MR 历史，回到 `plan_change` 重新生成方案。
+
 
 ## 3. 编排器与 GitLab/Jenkins/SLS
 
@@ -166,6 +250,12 @@ def get_build_status(job_name: str, build_number: int) -> Dict[str, Any]  # 返�
 
 工具层内部根据公司安全策略保存鉴权信息，接口调用由编排器传递必要参数即可。
 
+第一版发布参数约束：
+
+- Jenkins 使用 `repo`, `targetBranch`, `mergedCommitSha`, `env`, `taskId` 作为标准参数。
+- 不直接使用 `sourceBranch` 作为发布输入。
+- 若 Jenkins 只能按分支发布，则仍需记录本次发布对应的 `mergedCommitSha` 用于审计。
+
 
 ## 4. 数据模型
 
@@ -194,3 +284,42 @@ def get_build_status(job_name: str, build_number: int) -> Dict[str, Any]  # 返�
 ```
 
 以上模型可根据业务需要扩展，但应保持字段语义明确和版本可扩展性。
+
+第一版建议至少落以下实体表：
+
+1. `task`
+   - 存任务主状态、当前节点、任务输入、主仓库、风险等级、当前 runId。
+2. `task_node_run`
+   - 存每个节点的执行历史：开始时间、结束时间、状态、重试次数、摘要、eventId。
+3. `approval_record`
+   - 存审批人、动作、批注、回调事件 ID、审批轮次。
+4. `deploy_run`
+   - 存每个服务的发布顺序、Jenkins job、build number、结果、日志链接、回滚结果。
+5. `dependency_config`
+   - 存服务依赖图和规则配置的版本化内容，不允许编排器直接改生产生效版本。
+6. `memory_suggestion`
+   - 存学习层生成的规则更新建议及审核状态。
+
+## 5. 状态机约定
+
+任务主状态建议固定为：
+
+- `CREATED`
+- `RUNNING`
+- `WAITING_APPROVAL`
+- `APPROVED_NO_AUTO_DEPLOY`
+- `DEPLOYING`
+- `SUCCESS`
+- `FAILED`
+- `REJECTED`
+- `CANCELLED`
+
+节点状态建议固定为：
+
+- `PENDING`
+- `RUNNING`
+- `SUCCESS`
+- `FAILED`
+- `RETRYING`
+- `SKIPPED`
+- `WAITING_EXTERNAL_EVENT`
