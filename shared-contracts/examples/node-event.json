@@ -1,0 +1,17 @@
+{
+  "eventId": "evt_20260319_001",
+  "taskId": "TASK-20260319-001",
+  "nodeCode": "plan_change",
+  "nodeStatus": "RUNNING",
+  "message": "正在生成改动计划",
+  "progress": 60,
+  "operatorType": "SYSTEM",
+  "payload": {
+    "candidateRepos": [
+      "order-service",
+      "account-service"
+    ],
+    "riskLevel": "medium"
+  },
+  "occurredAt": "2026-03-19T12:05:00+08:00"
+}

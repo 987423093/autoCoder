@@ -1,0 +1,19 @@
+{
+  "type": "auto",
+  "description": "订单服务创建订单时出现空指针，请分析并给出修复方案",
+  "logs": [
+    "java.lang.NullPointerException at com.company.order.OrderService.create(OrderService.java:88)"
+  ],
+  "env": "dev",
+  "assignee": "u_001",
+  "approvers": [
+    "ou_xxx_approver_1"
+  ],
+  "watchers": [
+    "ou_xxx_watcher_1"
+  ],
+  "metadata": {
+    "source": "admin-console",
+    "priority": "P2"
+  }
+}
